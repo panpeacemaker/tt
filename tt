@@ -1,0 +1,718 @@
+#!/usr/bin/env python3
+"""tt - minimal Kimai client (optionally behind Cloudflare Access).
+
+  tt login                       cache credentials from Bitwarden (only bw call)
+  tt start CUSTOMER [ACTIVITY] [DESCRIPTION...]
+  tt stop [--id N] [--end END] [DESCRIPTION...]  stop a running timer (optionally set description)
+                                 END: last work time, HH:MM (today), YYYY-MM-DDTHH:MM or +1h30m from begin
+  tt cancel [--id N]             delete a running timer, nothing booked
+                                 --id is needed only when several timers run (parallel agents)
+  tt auto                        SessionStart hook: start the default activity for the repo in cwd unless a timer
+                                 for the same project already runs (TT_NOAUTO=1 skips)
+  tt settle [--dry-run]          T3 settle script: ask the settled thread to book the timers it ran
+                                 (tt auto/start record the T3CODE_THREAD_ID that runs each timer)
+  tt log CUSTOMER ACTIVITY BEGIN END DESCRIPTION... [--tag T] [--nonbillable]
+                                 BEGIN: HH:MM or YYYY-MM-DDTHH:MM; END: same or +90m / +1h30m
+  tt pr DIR N [ACTIVITY] [--begin HH:MM] [--customer NAME]
+                                 log finished task PR ~/git/DIR #N (created..now, title + URL)
+  tt status [--statusbar]
+  tt customers
+
+Config: $XDG_CONFIG_HOME/tt/config.json (default ~/.config/tt/config.json), see README.md.
+Credentials: Bitwarden item bitwarden_item (Kimai token), optional cloudflare_item (Cloudflare Access token).
+Activities: default_activity from the config; any unique prefix works.
+"""
+import contextlib
+import datetime as dt
+import fcntl
+import http.client
+import json
+import os
+import re
+import sqlite3
+import subprocess
+import sys
+import unicodedata
+import urllib.error
+import urllib.parse
+import urllib.request
+
+CONF_DIR = os.path.join(os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config"), "tt")
+CONFIG = os.path.join(CONF_DIR, "config.json")
+CONF = {}  # filled from CONFIG by load_config() at startup
+CACHE = os.path.join(CONF_DIR, "me.json")
+THREADS = os.path.join(CONF_DIR, "threads.json")  # timer id -> T3 threads that ran it / were asked to book it
+T3 = os.path.expanduser("~/.local/bin/t3")
+SB_SIGNAL = 13
+FMT = "%Y-%m-%dT%H:%M:%S"
+MIN_ENTRY = dt.timedelta(minutes=15)  # every booking lasts at least this long in total
+BREAK = dt.timedelta(minutes=15)  # a pause between agent runs longer than this is not booked
+T3_DB = os.path.expanduser("~/.t3/userdata/statev2.sqlite")  # read-only source of agent run times
+
+
+class TTError(Exception):
+    pass
+
+
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    """urllib copies the Authorization header to any redirect target, so a redirect fails as an HTTP error instead."""
+
+    def redirect_request(self, *args):
+        return None
+
+
+# Plain http is allowed only for localhost (see load_config), so it never goes through a proxy.
+OPENER = urllib.request.build_opener(
+    NoRedirect, urllib.request.ProxyHandler({k: v for k, v in urllib.request.getproxies().items() if k != "http"})
+)
+
+
+def load_config():
+    try:
+        with open(CONFIG, encoding="utf-8") as f:
+            conf = json.load(f)
+    except FileNotFoundError:
+        raise TTError(f"no config file {CONFIG}, see README.md")
+    except (OSError, ValueError) as e:
+        raise TTError(f"{CONFIG}: {e}")
+    if not isinstance(conf, dict):
+        raise TTError(f"{CONFIG}: expected a JSON object")
+    for key in ("url", "bitwarden_item", "default_activity"):
+        if not conf.get(key) or not isinstance(conf[key], str):
+            raise TTError(f"{CONFIG}: missing key '{key}' (a non-empty string)")
+    try:
+        u = urllib.parse.urlsplit(conf["url"])
+        u.port  # raises ValueError for a malformed port
+    except ValueError:
+        u = None
+    # The token travels in a header, so plain http is allowed only on this machine.
+    local = u and u.scheme == "http" and u.hostname in ("localhost", "127.0.0.1", "::1")
+    if not u or not (u.scheme == "https" or local) or not u.hostname or re.search(r"[\x00-\x20\x7f]", conf["url"]):
+        raise TTError(f"{CONFIG}: url must look like https://kimai.example.com/api (http only for localhost)")
+    for key, kind in (("cloudflare_item", str), ("default_project", str), ("dir_customer", dict)):
+        if conf.get(key) is not None and not isinstance(conf[key], kind):
+            raise TTError(f"{CONFIG}: '{key}' must be a {'string' if kind is str else 'JSON object'}")
+    if not all(isinstance(v, str) for v in (conf.get("dir_customer") or {}).values()):
+        raise TTError(f"{CONFIG}: the values in 'dir_customer' must be strings")
+    CONF.update(conf)
+
+
+def bw_fields(item, *names):
+    """Return the custom fields of a Bitwarden item; every name in names must be present."""
+    try:
+        # BW_NOINTERACTION: a locked vault fails at once instead of prompting on the captured stderr.
+        out = subprocess.run(["bw", "get", "item", item], capture_output=True, text=True,
+                             env={**os.environ, "BW_NOINTERACTION": "true"})
+    except FileNotFoundError:
+        raise TTError("bw not found, install the Bitwarden CLI")
+    if out.returncode:
+        raise TTError(f"bw get item {item}: {out.stderr.strip() or 'failed (locked? run: bw unlock)'}")
+    try:
+        fields = {f["name"]: f["value"] for f in json.loads(out.stdout).get("fields") or []}
+    except (ValueError, AttributeError, KeyError, TypeError):
+        raise TTError(f"bw get item {item}: unexpected output")
+    for name in names:
+        value = fields.get(name)
+        # These values go into HTTP headers; a line break there would echo the secret in an error message.
+        if not value or not isinstance(value, str) or re.search(r"[\x00-\x20\x7f]", value):
+            raise TTError(f"Bitwarden item {item}: custom field {name} is missing or contains spaces or line breaks")
+    return fields
+
+
+def login():
+    creds = {"url": CONF["url"], "token": bw_fields(CONF["bitwarden_item"], "kimai_api_token")["kimai_api_token"]}
+    if CONF.get("cloudflare_item"):  # holds the Cloudflare Access service token
+        cf = bw_fields(CONF["cloudflare_item"], "CF-Access-Client-Id", "CF-Access-Client-Secret")
+        creds["cf_id"] = cf["CF-Access-Client-Id"]
+        creds["cf_secret"] = cf["CF-Access-Client-Secret"]
+    os.makedirs(os.path.dirname(CACHE), mode=0o700, exist_ok=True)
+    fd = os.open(CACHE, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    os.fchmod(fd, 0o600)  # O_CREAT sets the mode only when it creates the file
+    with os.fdopen(fd, "w") as f:
+        json.dump(creds, f)
+    me = api("GET", "/users/me")
+    print(f"logged in as {me['username']}")
+
+
+def creds():
+    try:
+        with open(CACHE) as f:
+            c = json.load(f)
+    except FileNotFoundError:
+        raise TTError("no cached credentials, run: tt login")
+    except (OSError, ValueError):
+        c = None
+    if not isinstance(c, dict) or not isinstance(c.get("token"), str):
+        raise TTError(f"cannot read {CACHE}, run: tt login")
+    return c
+
+
+def api(method, path, body=None, timeout=10):
+    c = creds()
+    if c.get("url") != CONF["url"]:  # never send a token cached for one server to another
+        raise TTError("the cached login is for another url, run: tt login")
+    headers = {
+        "Authorization": f"Bearer {c['token']}",
+        "Content-Type": "application/json",
+        "Accept": "application/json",
+        "User-Agent": "tt-cli/1.0",  # Cloudflare 1010 blocks Python-urllib
+    }
+    if CONF.get("cloudflare_item") and c.get("cf_id"):  # tt login caches these only when cloudflare_item is set
+        headers["CF-Access-Client-Id"] = c["cf_id"]
+        headers["CF-Access-Client-Secret"] = c["cf_secret"]
+    req = urllib.request.Request(
+        CONF["url"] + path,
+        method=method,
+        data=None if body is None else json.dumps(body).encode(),
+        headers=headers,
+    )
+    try:
+        with OPENER.open(req, timeout=timeout) as r:
+            data = r.read()
+            return json.loads(data) if data else None
+    except urllib.error.HTTPError as e:
+        with e:
+            raise TTError(f"{method} {path}: HTTP {e.code} {e.read()[:300].decode(errors='replace')}")
+    except json.JSONDecodeError:
+        raise TTError(f"{method} {path}: the answer is not JSON, check the url in {CONFIG}")
+    except (OSError, ValueError, http.client.HTTPException) as e:  # network errors, a cut-off or non-JSON answer
+        raise TTError(f"{method} {path}: {e}")
+
+
+def norm(s):
+    s = unicodedata.normalize("NFKD", s.lower())
+    return "".join(ch for ch in s if ch.isalnum())
+
+
+def pick(name, items, label, key):
+    """Exact normalized match first, then unique substring match."""
+    n = norm(name)
+    if not n:  # an empty name would match every item, or one made only of punctuation
+        raise TTError(f"name a {label}: " + ", ".join(sorted(key(i) for i in items)))
+    exact =[i for i in items if norm(key(i)) == n]
+    hits = exact or [i for i in items if n in norm(key(i))]
+    if len(hits) == 1:
+        return hits[0]
+    names = ", ".join(sorted(key(i) for i in (hits or items)))
+    raise TTError(f"{label} '{name}' {'ambiguous' if hits else 'not found'}: {names}")
+
+
+def project_for(customer):
+    """CUSTOMER or CUSTOMER/PROJECT; a customer with several projects defaults to default_project."""
+    customer, _, project = customer.partition("/")
+    projects = [p for p in api("GET", "/projects?visible=1") if p.get("parentTitle")]
+    cust = pick(customer, sorted({p["parentTitle"] for p in projects}), "customer", lambda c: c)
+    own = [p for p in projects if p["parentTitle"] == cust]
+    if project or len(own) > 1:
+        return pick(project or CONF.get("default_project", ""), own, f"{cust} project", lambda p: p["name"])
+    return own[0]
+
+
+def activity_id(name):
+    acts = api("GET", "/activities?visible=1&globals=true")
+    return pick(name, acts, "activity", lambda a: a["name"])["id"]
+
+
+def parse_time(s, base=None):
+    now = dt.datetime.now().replace(second=0, microsecond=0)
+    m = re.fullmatch(r"\+(?:(\d+)h)?(?:(\d+)m)?", s)
+    if m and base and any(m.groups()):
+        return base + dt.timedelta(hours=int(m[1] or 0), minutes=int(m[2] or 0))
+    if re.fullmatch(r"\d{1,2}:\d{2}", s):
+        h, mi = map(int, s.split(":"))
+        try:
+            return now.replace(hour=h, minute=mi)
+        except ValueError:
+            raise TTError(f"bad time '{s}' (use HH:MM, YYYY-MM-DDTHH:MM or +1h30m)")
+    try:
+        return dt.datetime.fromisoformat(s).replace(tzinfo=None)
+    except ValueError:
+        raise TTError(f"bad time '{s}' (use HH:MM, YYYY-MM-DDTHH:MM or +1h30m)")
+
+
+def active():
+    return api("GET", "/timesheets/active", timeout=4)
+
+
+def refresh_bar():
+    subprocess.run(["pkill", f"-RTMIN+{SB_SIGNAL}", "dwmblocks"], stderr=subprocess.DEVNULL)
+
+
+def pick_running(args):
+    """Return (running timer, remaining args); --id N selects one when several run."""
+    run = active()
+    if not run:
+        raise TTError("no running timer")
+    want, rest = None, []
+    it = iter(args)
+    for a in it:
+        if a == "--id":
+            want = next(it, "")
+        else:
+            rest.append(a)
+    if want is not None:
+        hit = [t for t in run if str(t["id"]) == want.lstrip("#")]
+        if not hit:
+            raise TTError(f"no running timer #{want}")
+        return hit[0], rest
+    if len(run) > 1:
+        raise TTError("several timers run, pass --id N: " + ", ".join(f"#{t['id']} {describe(t)}" for t in run))
+    return run[0], rest
+
+
+def start(args):
+    if not args:
+        raise TTError("usage: tt start CUSTOMER [ACTIVITY] [DESCRIPTION...]")
+    proj = project_for(args[0])
+    act = activity_id(args[1] if len(args) > 1 else CONF["default_activity"])
+    body = {
+        "project": proj["id"], "activity": act,
+        "begin": dt.datetime.now().strftime(FMT),
+        "description": " ".join(args[2:]),
+    }
+    ts = api("POST", "/timesheets", body)
+    refresh_bar()
+    record_thread(ts["id"])
+    print(f"started #{ts['id']} {proj['parentTitle']}")
+    return ts
+
+
+def stop_end(begin, stopped, end=None):
+    """End to book: --end (HH:MM, ISO or +duration from begin), at most stopped, at least begin + MIN_ENTRY."""
+    if end is not None and re.fullmatch(r"\d{1,2}:\d{2}", end) and begin.date() != dt.date.today():
+        raise TTError(f"--end {end} is ambiguous: the timer began on {begin:%Y-%m-%d}; use YYYY-MM-DDTHH:MM")
+    want = parse_time(end, begin) if end is not None else stopped
+    if want < begin:
+        raise TTError(f"--end {end} is before the timer began ({begin:%Y-%m-%dT%H:%M}); use YYYY-MM-DDTHH:MM")
+    return max(begin + MIN_ENTRY, min(want, stopped))
+
+
+def stop(args):
+    ts, args = pick_running(args)
+    end = None
+    if "--end" in args:
+        i = args.index("--end")
+        end, args = (args[i + 1:i + 2] or [""])[0], args[:i] + args[i + 2:]
+    begin = dt.datetime.fromisoformat(ts["begin"]).replace(tzinfo=None)
+    if end is not None:
+        stop_end(begin, dt.datetime.now(), end)  # reject a bad --end before anything changes
+    if args:
+        api("PATCH", f"/timesheets/{ts['id']}", {"description": " ".join(args)})
+    done = api("PATCH", f"/timesheets/{ts['id']}/stop")
+    stopped = dt.datetime.fromisoformat(done["end"]).replace(tzinfo=None)
+    booked = stop_end(begin, stopped, end)
+    segs = work_segments(thread_runs(load_threads().get(str(ts["id"]), {}).get("threads", [])), begin, booked)
+    if not segs:  # no T3 thread ran this timer: book the whole span
+        if booked != stopped:
+            api("PATCH", f"/timesheets/{ts['id']}", {"end": booked.strftime(FMT)})
+        refresh_bar()
+        return print(f"stopped {describe(ts)} {begin:%H:%M}-{booked:%H:%M}")
+    # The timer keeps the first work span; every later span becomes its own entry.
+    ref = lambda v: v["id"] if isinstance(v, dict) else v
+    body = {"project": ref(ts["project"]), "activity": ref(ts["activity"]),
+            "description": " ".join(args) if args else ts.get("description") or "",
+            "billable": ts.get("billable", True)}
+    if ts.get("tags"):
+        body["tags"] = ",".join(ts["tags"])
+    span = lambda s: f"{s[0]:%Y-%m-%d %H:%M}-{s[1]:%H:%M}"
+    for i, s in enumerate(segs):
+        try:
+            if i:
+                api("POST", "/timesheets", dict(body, begin=s[0].strftime(FMT), end=s[1].strftime(FMT)))
+            else:
+                api("PATCH", f"/timesheets/{ts['id']}", {"begin": s[0].strftime(FMT), "end": s[1].strftime(FMT)})
+        except TTError as e:
+            refresh_bar()
+            if not i:
+                raise TTError(f"#{ts['id']} stopped with the whole span {span((begin, stopped))} booked; NOT split into"
+                              f" {', '.join(map(span, segs))} ({e}); fix it in Kimai")
+            raise TTError(f"#{ts['id']} booked {', '.join(map(span, segs[:i]))}; NOT booked {', '.join(map(span, segs[i:]))}"
+                          f" ({e}); add them with tt log")
+    refresh_bar()
+    total = sum((b - a for a, b in segs), dt.timedelta())
+    print(f"stopped {describe(ts)} worked {int(total.total_seconds() // 3600)}:{int(total.total_seconds() // 60 % 60):02d}"
+          f" without breaks over {int(BREAK.total_seconds() // 60)} min: {', '.join(map(span, segs))}")
+
+
+def thread_runs(threads):
+    """(start, end) of every agent run in these T3 threads and their delegated children, as local naive times.
+
+    end is None while a run is in progress. Reads the T3 database read-only; [] when it cannot."""
+    def local(s):
+        return dt.datetime.fromisoformat(s.replace("Z", "+00:00")).astimezone().replace(tzinfo=None) if s else None
+    if not threads or not os.path.exists(T3_DB):
+        return []
+    try:
+        with contextlib.closing(sqlite3.connect(f"file:{T3_DB}?mode=ro", uri=True, timeout=5)) as db:
+            # A queued run that never started (cancelled while waiting) has no startedAt and is no work.
+            rows = [r for t in threads for r in db.execute(
+                "WITH RECURSIVE tree(id) AS (SELECT ? UNION SELECT t.thread_id FROM orchestration_v2_projection_threads t"
+                " JOIN tree ON json_extract(t.payload_json, '$.lineage.parentThreadId') = tree.id)"
+                " SELECT json_extract(payload_json, '$.startedAt'), completed_at FROM orchestration_v2_projection_runs"
+                " WHERE thread_id IN tree AND json_extract(payload_json, '$.startedAt') IS NOT NULL", (t,))]
+        return [(local(a), local(b)) for a, b in rows if a]
+    except (sqlite3.Error, ValueError) as e:
+        print(f"tt: cannot read T3 run times ({e}); booking the whole span", file=sys.stderr)
+        return []
+
+
+def work_segments(runs, begin, end):
+    """Spans to book: runs clipped to [begin, end], joined across pauses up to BREAK, each at least MIN_ENTRY."""
+    segs = []
+    for a, b in sorted((max(a, begin), min(b or end, end)) for a, b in runs):
+        if b < a:  # the run lies outside the timer
+            continue
+        if segs and a - segs[-1][1] <= BREAK:
+            segs[-1][1] = max(segs[-1][1], b)
+        else:
+            segs.append([a, b])
+    # Stretch a short span forwards, then backwards, inside [begin, end]. It cannot reach its neighbours,
+    # because spans are more than BREAK apart and the stretch is shorter than MIN_ENTRY <= BREAK.
+    for s in segs:
+        short = MIN_ENTRY - (s[1] - s[0])
+        if short > dt.timedelta():
+            b = min(end, s[1] + short)
+            s[0], s[1] = max(begin, s[0] - (short - (b - s[1]))), b
+    return [tuple(s) for s in segs]
+
+
+def log(args):
+    tags, billable, rest = [], True, []
+    it = iter(args)
+    for a in it:
+        if a == "--tag":
+            tags.append(next(it, ""))
+        elif a == "--nonbillable":
+            billable = False
+        else:
+            rest.append(a)
+    if len(rest) < 5:
+        raise TTError("usage: tt log CUSTOMER ACTIVITY BEGIN END DESCRIPTION... [--tag T] [--nonbillable]")
+    begin = parse_time(rest[2])
+    end = parse_time(rest[3], begin)
+    if end <= begin:
+        raise TTError("END must be after BEGIN")
+    add_entry(project_for(rest[0]), activity_id(rest[1]), begin, end, " ".join(rest[4:]), tags, billable)
+
+
+def add_entry(proj, act, begin, end, desc, tags, billable):
+    """Create a finished entry. Skip duplicates (same description). Overlaps are
+    allowed: parallel agents book concurrent work (Kimai allow_overlapping_records)."""
+    q = urllib.parse.urlencode({
+        "begin": (begin - dt.timedelta(days=1)).strftime(FMT), "end": end.strftime(FMT), "size": 500,
+    })
+    for ts in sorted(api("GET", f"/timesheets?{q}"), key=lambda t: t["begin"]):
+        if (ts.get("description") or "").strip() == desc.strip():
+            print(f"duplicate: #{ts['id']} already has this description, skipped")
+            return
+    end = max(end, begin + MIN_ENTRY)
+    body = {
+        "project": proj["id"], "activity": act, "begin": begin.strftime(FMT),
+        "end": end.strftime(FMT), "description": desc, "billable": billable,
+    }
+    if tags:
+        body["tags"] = ",".join(tags)
+    ts = api("POST", "/timesheets", body)
+    print(f"logged #{ts['id']} {proj['parentTitle']} {begin:%H:%M}-{end:%H:%M}")
+
+
+MAX_PR_HOURS = 8
+
+
+def customer_for_dir(d):
+    # Repo dir name -> Kimai customer number, where the names differ (config dir_customer).
+    num, _, project = CONF.get("dir_customer", {}).get(d, re.sub(r"\.(cz|com|it|eu)$", "", d)).partition("/")
+    cust = [c for c in api("GET", "/customers?visible=1") if (c.get("number") or "") == num]
+    if len(cust) != 1:
+        raise TTError(f"no Kimai customer with number '{num}' for {d}, add {d} to dir_customer")
+    return cust[0]["name"] + (f"/{project}" if project else "")
+
+
+def cwd_customer():
+    """Kimai customer (CUSTOMER or CUSTOMER/PROJECT) for the git repo in cwd; None outside a git repo."""
+    out = subprocess.run(["git", "rev-parse", "--path-format=absolute", "--git-common-dir"],
+                         capture_output=True, text=True)
+    if out.returncode:
+        return None
+    common = out.stdout.strip()
+    return customer_for_dir(os.path.basename(os.path.dirname(common) if common.endswith("/.git") else common))
+
+
+def load_threads():
+    try:
+        with open(THREADS) as f:
+            state = json.load(f)
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(state, dict):
+        return {}
+    return {k: v for k, v in state.items() if isinstance(v, dict)}
+
+
+def update_threads(change):
+    """Read-modify-write threads.json under a lock, so parallel tt runs do not lose each other's records."""
+    os.makedirs(os.path.dirname(THREADS), exist_ok=True)
+    with open(THREADS + ".lock", "w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        state = load_threads()
+        change(state)
+        tmp = f"{THREADS}.{os.getpid()}.tmp"
+        with open(tmp, "w") as f:
+            json.dump(state, f)
+        os.replace(tmp, THREADS)
+
+
+def t3_thread(thread):
+    """The thread record from `t3 thread show`; None when T3 says it is gone; raises TTError when unreadable."""
+    out = subprocess.run([T3, "thread", "show", thread, "--json", "--messages", "0"],
+                         capture_output=True, text=True, timeout=20)
+    if out.returncode:
+        if "no longer available" in out.stdout + out.stderr:
+            return None
+        raise TTError(f"t3 thread show {thread} failed: {(out.stderr or out.stdout).strip()[-200:]}")
+    try:
+        return json.loads(out.stdout)["thread"]
+    except (ValueError, KeyError, TypeError):
+        raise TTError(f"t3 thread show {thread}: unreadable answer")
+
+
+def record_thread(ts_id):
+    """Remember which top-level T3 thread runs timer ts_id, so tt settle can ask it to book it.
+
+    T3 runs settle scripts only for top-level threads, so a delegated child records its root thread."""
+    thread = os.environ.get("T3CODE_THREAD_ID")
+    if not thread:
+        return
+    try:
+        for _ in range(5):
+            parent = (t3_thread(thread) or {}).get("parentThreadId")
+            if not parent:
+                break
+            thread = parent
+    except (TTError, OSError, subprocess.SubprocessError):
+        pass  # keep the nearest known thread
+    def add(state):
+        threads = state.setdefault(str(ts_id), {}).setdefault("threads", [])
+        if thread not in threads:
+            threads.append(thread)
+    try:
+        update_threads(add)
+    except OSError as e:
+        print(f"tt: cannot record the thread of #{ts_id}: {e}", file=sys.stderr)
+
+
+def auto(args):
+    """SessionStart hook: start a default activity timer for the repo in cwd unless one runs. Never fails."""
+    try:
+        if os.environ.get("TT_NOAUTO"):
+            return print("tt auto: skipped (TT_NOAUTO)")
+        cust = cwd_customer()
+        if cust is None:
+            return print("tt auto: not a git repo, no timer")
+        proj = project_for(cust)
+        same = [t for t in active() if (t.get("project") or {}).get("id") == proj["id"]]
+        if same:
+            record_thread(same[0]["id"])
+            return print(f"tt auto: timer already running: #{same[0]['id']} {describe(same[0])}")
+        ts = start([cust, CONF["default_activity"], "auto"])
+        print(f"tt auto: this session owns timer #{ts['id']}. When the task is done, book it with "
+              f"tt stop --id {ts['id']} --end <time of last real work> <description>; never leave it running.")
+    except TTError as e:
+        print(f"tt auto: {e} (no timer started; run tt start manually)")
+
+
+SETTLE_PROMPT = """[tt settle] Automated message from the T3 settle script, not typed by the user.
+This thread was settled while these Kimai timers still run:
+{timers}
+Book this thread's time now:
+1. For each timer this thread ran: tt stop --id N --end <time of your last real work in this thread> <one-line description of what this thread did>. Write the description in the thread's language. tt stop books only the agent run times of the threads that ran the timer and leaves out every pause over 15 minutes.
+2. Book a timer that no thread recorded only if this thread's work clearly matches its customer and time span.
+3. If you cannot tell which timer or customer the work belongs to, ask the user and change nothing.
+4. Then settle this thread again with t3_thread_organize (action "settle"), unless you asked the user a question.
+Reply in one short line."""
+
+
+def settle_pick(run, state, thread, proj_id, is_active):
+    """Running timers to hand to a settled thread, as (timer, recorded by this thread).
+
+    A timer this thread recorded counts unless another recorded thread is still active (it books the timer when
+    it settles). A timer no thread recorded counts only when tt auto started it (description "auto") for the
+    project of the thread's repo, so a timer the user started by hand is never handed to an agent.
+    Timers this thread was already asked about never count again, so a settle cannot loop."""
+    pick = []
+    for t in run:
+        rec = state.get(str(t["id"]), {})
+        threads = rec.get("threads", [])
+        if thread in rec.get("asked", []):
+            continue
+        if thread in threads:
+            if not any(is_active(o) for o in threads if o != thread):
+                pick.append((t, True))
+        elif (not threads and proj_id is not None and t.get("description") == "auto"
+              and (t.get("project") or {}).get("id") == proj_id):
+            pick.append((t, False))
+    return pick
+
+
+def settle_message(pick):
+    return SETTLE_PROMPT.format(timers="\n".join(
+        f"- #{t['id']} {describe(t)}, started {dt.datetime.fromisoformat(t['begin']):%Y-%m-%d %H:%M}, "
+        f"description '{t.get('description') or ''}', "
+        + ("this thread ran it" if own else "no thread recorded it") for t, own in pick))
+
+
+def thread_active(thread):
+    """True unless T3 reports the thread settled, archived or gone; a failed or unreadable answer counts as active."""
+    try:
+        t = t3_thread(thread)
+    except (TTError, OSError, subprocess.SubprocessError):
+        return True
+    return t is not None and not (t.get("settled") or t.get("archived"))
+
+
+def settle(args):
+    """T3 settle script: send the settled thread a request to book the timers it ran. Never fails."""
+    thread = os.environ.get("T3CODE_THREAD_ID")
+    if not thread:
+        return print("tt settle: T3CODE_THREAD_ID is not set; run it as a T3 settle script")
+    try:
+        run = active()
+        state = load_threads()
+        stale = set(state) - {str(t["id"]) for t in run}  # timers that ended; entries added meanwhile stay
+        try:
+            cust = cwd_customer()
+            proj_id = project_for(cust)["id"] if cust else None
+        except TTError:
+            proj_id = None
+        pick = settle_pick(run, state, thread, proj_id, thread_active)
+        if "--dry-run" in args:
+            return print(settle_message(pick) if pick else "tt settle: no running timer for this thread to book")
+
+        def mark(state):
+            for k in stale:
+                state.pop(k, None)
+            for t, _ in pick:  # marked before the send: at most one request per timer, never a loop
+                asked = state.setdefault(str(t["id"]), {}).setdefault("asked", [])
+                if thread not in asked:
+                    asked.append(thread)
+        update_threads(mark)
+        if not pick:
+            return print("tt settle: no running timer for this thread to book")
+        out = subprocess.run([T3, "thread", "send", thread, "-"], input=settle_message(pick), capture_output=True,
+                             text=True, timeout=120)
+        if out.returncode:
+            return print(f"tt settle: t3 thread send failed: {(out.stderr or out.stdout).strip()[-300:]}")
+        print("tt settle: asked the thread to book " + ", ".join(f"#{t['id']}" for t, _ in pick))
+    except (TTError, OSError, subprocess.SubprocessError) as e:
+        print(f"tt settle: {e}")
+
+
+def cancel(args):
+    """Delete the running timer without booking it."""
+    ts, _ = pick_running(args)
+    api("DELETE", f"/timesheets/{ts['id']}")
+    refresh_bar()
+    print(f"cancelled #{ts['id']} {describe(ts)}")
+
+
+def pr(args):
+    """Log a finished task PR: ~/git/DIR PR N, from PR creation (or --begin) to now."""
+    opts, rest = {}, []
+    it = iter(args)
+    for a in it:
+        if a in ("--begin", "--customer"):
+            opts[a] = next(it, "")
+        else:
+            rest.append(a)
+    if len(rest) not in (2, 3):
+        raise TTError("usage: tt pr DIR N [ACTIVITY] [--begin HH:MM] [--customer NAME]")
+    d, n = rest[0], rest[1]
+    # The Forgejo repo name often differs from the dir path (nested dirs such as
+    # customers/<customer>/<project>, renamed repos), so read it from origin.
+    cwd = os.path.expanduser(f"~/git/{d}")
+    url = subprocess.run(["git", "remote", "get-url", "origin"],
+                         capture_output=True, text=True, cwd=cwd).stdout.strip()
+    repo = "/".join(re.split(r"[/:]", re.sub(r"\.git$", "", url).rstrip("/"))[-2:])
+    if repo.count("/") != 1:
+        raise TTError(f"no Forgejo origin remote in ~/git/{d}")
+    out = subprocess.run(["tea", "api", f"repos/{repo}/pulls/{n}"],
+                         capture_output=True, text=True, cwd=cwd)
+    if out.returncode:
+        raise TTError(f"tea api pulls/{n} in ~/git/{d} failed: {out.stderr.strip()[:200]}")
+    p = json.loads(out.stdout)
+    if "html_url" not in p:
+        raise TTError(f"PR {d}#{n} not found")
+    title = re.sub(r"^WIP:\s*", "", p["title"])
+    desc = f"{title} {p['html_url']}"
+    end = dt.datetime.now().replace(second=0, microsecond=0)
+    if "--begin" in opts:
+        begin = parse_time(opts["--begin"])
+    else:
+        begin = dt.datetime.fromisoformat(p["created_at"]).astimezone().replace(tzinfo=None, second=0)
+    if end - begin > dt.timedelta(hours=MAX_PR_HOURS):
+        raise TTError(f"PR open {(end - begin).total_seconds() / 3600:.1f} h (parked?); pass --begin HH:MM")
+    if "--customer" in opts:
+        proj = project_for(opts["--customer"])
+    else:
+        proj = project_for(customer_for_dir(os.path.basename(d.rstrip("/"))))
+    tags, billable = [], True
+    add_entry(proj, activity_id(rest[2] if len(rest) > 2 else CONF["default_activity"]), begin, end, desc, tags, billable)
+
+
+def describe(ts):
+    begin = dt.datetime.fromisoformat(ts["begin"])
+    mins = int((dt.datetime.now(begin.tzinfo) - begin).total_seconds() // 60)
+    proj = ts.get("project") or {}
+    cust = (proj.get("customer") or {}).get("name") if isinstance(proj, dict) else None
+    act = (ts.get("activity") or {}).get("name", "") if isinstance(ts.get("activity"), dict) else ""
+    return f"{cust or '?'} {act} {mins // 60}:{mins % 60:02d}".replace("  ", " ")
+
+
+def status(args):
+    bar = "--statusbar" in args
+    try:
+        run = active()
+    except TTError:
+        if bar:
+            print("⏱?")
+            return
+        raise
+    if bar and run:
+        print("⏱ " + describe(run[0]) + (f" +{len(run) - 1}" if len(run) > 1 else ""))
+    for t in [] if bar else run:
+        print(f"running: #{t['id']} {describe(t)}")
+    if not run and not bar:
+        print("no running timer")
+
+
+def customers(_):
+    for p in sorted(api("GET", "/projects?visible=1"), key=lambda p: p.get("parentTitle") or ""):
+        print(f"{p.get('parentTitle')}\t{p['name']}")
+
+
+CMDS = {"auto": auto, "settle": settle, "cancel": cancel, "start": start, "stop": stop, "log": log, "pr": pr, "status": status, "customers": customers}
+
+
+def main(argv):
+    if not argv or argv[0] in ("-h", "--help", "help"):
+        print(__doc__.strip())
+        return 0
+    try:
+        if argv[0] != "login" and argv[0] not in CMDS:
+            raise TTError(f"unknown command {argv[0]}")
+        load_config()
+        if argv[0] == "login":
+            login()
+        else:
+            CMDS[argv[0]](argv[1:])
+    except TTError as e:
+        print(f"tt: {e}", file=sys.stderr)
+        if argv[0] == "status" and "--statusbar" in argv:
+            print("⏱?")  # keep the status bar block visible
+            return 0
+        return 0 if argv[0] in ("auto", "settle") else 1  # hooks never fail, even without a config
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
