@@ -666,7 +666,8 @@ def describe(ts):
     cust = (proj.get("customer") or {}).get("name") if isinstance(proj, dict) else None
     name = proj.get("name") if isinstance(proj, dict) else None
     where = f"{cust or '?'}/{name}" if name else cust or "?"
-    return f"{where} {mins // 60}:{mins % 60:02d} {ts.get('description') or ''}".strip()
+    desc = "" if ts.get("description") == "auto" else ts.get("description") or ""  # "auto" only marks tt auto timers
+    return f"{where} {mins // 60}:{mins % 60:02d} {desc}".strip()
 
 
 def status(args):
@@ -681,7 +682,7 @@ def status(args):
     if bar and run:
         print("⏱ " + describe(run[0]) + (f" +{len(run) - 1}" if len(run) > 1 else ""))
     for t in [] if bar else run:
-        print(f"running: #{t['id']} {describe(t)}")
+        print(f"⏱ #{t['id']} {describe(t)}")
     if not run and not bar:
         print("no running timer")
 

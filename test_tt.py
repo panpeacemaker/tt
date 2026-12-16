@@ -98,6 +98,7 @@ class TT(unittest.TestCase):
               "project": {"name": "homeassistant", "customer": {"name": "Osobní"}}}
         self.assertEqual(tt.describe(ts), "Osobní/homeassistant 1:15 Fix status")
         self.assertEqual(tt.describe({"begin": begin, "project": 7, "description": None}), "? 1:15")
+        self.assertEqual(tt.describe(dict(ts, description="auto")), "Osobní/homeassistant 1:15")
 
     def test_empty_name_never_matches(self):
         items = ["-", "Development", "Design"]
