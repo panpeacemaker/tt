@@ -695,6 +695,19 @@ def customers(_):
 CMDS = {"auto": auto, "settle": settle, "cancel": cancel, "start": start, "stop": stop, "log": log, "pr": pr, "status": status, "customers": customers}
 
 
+def usage(cmd):
+    """The lines of __doc__ that describe cmd: its "  tt CMD" line and the indented lines below it."""
+    lines, keep = [], False
+    for line in __doc__.splitlines():
+        if line.startswith("  tt "):
+            keep = line.split()[1] == cmd
+        elif not line.startswith("    "):
+            keep = False
+        if keep:
+            lines.append(line)
+    return "\n".join(lines)
+
+
 def main(argv):
     if not argv or argv[0] in ("-h", "--help", "help"):
         print(__doc__.strip())
@@ -702,6 +715,9 @@ def main(argv):
     try:
         if argv[0] != "login" and argv[0] not in CMDS:
             raise TTError(f"unknown command {argv[0]}")
+        if "-h" in argv[1:] or "--help" in argv[1:]:  # never as a description: tt stop --help once booked a timer
+            print(usage(argv[0]))
+            return 0
         load_config()
         if argv[0] == "login":
             login()
