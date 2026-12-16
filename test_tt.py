@@ -92,6 +92,14 @@ class TT(unittest.TestCase):
         self.assertEqual(out.getvalue(), "⏱?\n" * len(bad))
         self.assertEqual(err.getvalue().count("url must look like"), len(bad))
 
+    def test_describe_shows_customer_and_project(self):
+        begin = (tt.dt.datetime.now().astimezone() - tt.dt.timedelta(minutes=75)).isoformat()
+        ts = {"begin": begin, "activity": {"name": "Správa"}, "description": "Fix status",
+              "project": {"name": "homeassistant", "customer": {"name": "Osobní"}}}
+        self.assertEqual(tt.describe(ts), "Osobní/homeassistant 1:15 Fix status")
+        self.assertEqual(tt.describe({"begin": begin, "project": 7, "description": None}), "? 1:15")
+        self.assertEqual(tt.describe(dict(ts, description="auto")), "Osobní/homeassistant 1:15")
+
     def test_empty_name_never_matches(self):
         items = ["-", "Development", "Design"]
         for name in ("", "-", " "):
