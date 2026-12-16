@@ -664,8 +664,10 @@ def describe(ts):
     mins = int((dt.datetime.now(begin.tzinfo) - begin).total_seconds() // 60)
     proj = ts.get("project") or {}
     cust = (proj.get("customer") or {}).get("name") if isinstance(proj, dict) else None
+    name = proj.get("name") if isinstance(proj, dict) else None
     act = (ts.get("activity") or {}).get("name", "") if isinstance(ts.get("activity"), dict) else ""
-    return f"{cust or '?'} {act} {mins // 60}:{mins % 60:02d}".replace("  ", " ")
+    where = f"{cust or '?'}/{name}" if name else cust or "?"
+    return f"{where} {act} {mins // 60}:{mins % 60:02d}".replace("  ", " ")
 
 
 def status(args):

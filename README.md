@@ -72,7 +72,8 @@ Customer, project and activity names match on any unique part, and case and acce
 `tt log` and `tt pr` skip an entry when one between a day before its begin and its end already has the same
 description, so running them twice books the time once.
 
-`tt status --statusbar` prints one short line for a status bar. Start, stop and cancel also send
+`tt status` shows each running timer as customer/project, activity and elapsed time. `tt status --statusbar`
+prints one short line for a status bar. Start, stop and cancel also send
 `RTMIN+13` to dwmblocks so the bar updates right away. If you don't run dwmblocks, nothing happens.
 
 ## Tests
