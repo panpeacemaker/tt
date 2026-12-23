@@ -160,6 +160,15 @@ class TT(unittest.TestCase):
                 with self.assertRaises(tt.TTError):
                     tt.api("GET", "/users/me")
 
+    def test_pr_missing_dir_is_a_clear_error(self):
+        with tempfile.TemporaryDirectory() as home, \
+                mock.patch.dict(tt.os.environ, {"HOME": home}), \
+                mock.patch.object(tt, "load_config"), \
+                mock.patch.object(tt, "api", side_effect=AssertionError("request sent")), \
+                contextlib.redirect_stderr(io.StringIO()) as err:
+            self.assertEqual(tt.main(["pr", "missing", "1"]), 1)
+        self.assertEqual(err.getvalue(), "tt: no directory ~/git/missing\n")
+
 
 if __name__ == "__main__":
     unittest.main()
