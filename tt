@@ -630,6 +630,8 @@ def pr(args):
     # The Forgejo repo name often differs from the dir path (nested dirs such as
     # customers/<customer>/<project>, renamed repos), so read it from origin.
     cwd = os.path.expanduser(f"~/git/{d}")
+    if not os.path.isdir(cwd):
+        raise TTError(f"no directory ~/git/{d}")
     url = subprocess.run(["git", "remote", "get-url", "origin"],
                          capture_output=True, text=True, cwd=cwd).stdout.strip()
     repo = "/".join(re.split(r"[/:]", re.sub(r"\.git$", "", url).rstrip("/"))[-2:])
