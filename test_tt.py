@@ -120,6 +120,21 @@ class TT(unittest.TestCase):
         self.assertIn("⏱?", out.getvalue())
         self.assertIn("unknown command bogus", err.getvalue())
 
+    def test_subcommand_help_never_touches_kimai(self):
+        for cmd in ["login", *tt.CMDS]:
+            for flag in ("-h", "--help"):
+                with mock.patch.object(tt, "load_config", side_effect=AssertionError("config loaded")), \
+                        mock.patch.object(tt, "api", side_effect=AssertionError("api called")), \
+                        contextlib.redirect_stdout(io.StringIO()) as out:
+                    self.assertEqual(tt.main([cmd, "--id", "1", flag, "x"]), 0, (cmd, flag))
+                self.assertTrue(out.getvalue().startswith(f"  tt {cmd}"), (cmd, out.getvalue()))
+                self.assertEqual(out.getvalue().count("  tt "), 1, (cmd, out.getvalue()))
+        with mock.patch.object(tt, "api", side_effect=AssertionError("api called")), \
+                contextlib.redirect_stdout(io.StringIO()) as out:
+            tt.main(["stop", "--help"])
+        self.assertIn("--end END", out.getvalue())
+        self.assertIn("+1h30m from begin", out.getvalue())
+
     def test_bw_never_prompts_and_fields_are_checked(self):
         calls = []
         def run(cmd, **kw):
