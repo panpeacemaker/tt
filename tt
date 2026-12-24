@@ -237,7 +237,8 @@ def active():
 
 
 def refresh_bar():
-    subprocess.run(["pkill", f"-RTMIN+{SB_SIGNAL}", "dwmblocks"], stderr=subprocess.DEVNULL)
+    with contextlib.suppress(OSError):  # no pkill on this machine
+        subprocess.run(["pkill", f"-RTMIN+{SB_SIGNAL}", "dwmblocks"], stderr=subprocess.DEVNULL)
 
 
 def pick_running(args):
@@ -262,7 +263,7 @@ def pick_running(args):
     return run[0], rest
 
 
-def start(args):
+def start_timer(args):
     if not args:
         raise TTError("usage: tt start CUSTOMER [ACTIVITY] [DESCRIPTION...]")
     proj = project_for(args[0])
@@ -274,9 +275,12 @@ def start(args):
     }
     ts = api("POST", "/timesheets", body)
     refresh_bar()
-    record_thread(ts["id"])
     print(f"started #{ts['id']} {proj['parentTitle']}")
     return ts
+
+
+def start(args):
+    record_thread(start_timer(args)["id"])
 
 
 def stop_end(begin, stopped, end=None):
@@ -519,17 +523,20 @@ def auto(args):
             fcntl.flock(lock, fcntl.LOCK_EX)
             run = active()
             same = [t for t in run if (t.get("project") or {}).get("id") == proj["id"]]
-            if same:
-                record_thread(same[0]["id"])
-                return print(f"tt auto: timer already running: #{same[0]['id']} {describe(same[0])}")
-            # Kimai silently ends the oldest timer when one more than the limit starts.
-            limit = (api("GET", "/config/timesheet") or {}).get("activeEntriesHardLimit")
-            if not isinstance(limit, int):
-                raise TTError("Kimai does not report activeEntriesHardLimit")
-            if len(run) >= limit:
-                return print(f"tt auto: {len(run)} timers run and Kimai allows {limit}, no timer started; "
-                             "book the time later with tt log")
-            ts = start([cust, CONF["default_activity"], "auto"])
+            if not same:
+                # Kimai silently ends the oldest timer when one more than the limit starts.
+                limit = (api("GET", "/config/timesheet") or {}).get("activeEntriesHardLimit")
+                if not isinstance(limit, int):
+                    raise TTError("Kimai does not report activeEntriesHardLimit")
+                if len(run) >= limit:
+                    return print(f"tt auto: {len(run)} timers run and Kimai allows {limit}, no timer started; "
+                                 "book the time later with tt log")
+                ts = start_timer([cust, CONF["default_activity"], "auto"])
+        # After the lock: record_thread asks T3, which can be slow, and other sessions wait for the lock.
+        if same:
+            record_thread(same[0]["id"])
+            return print(f"tt auto: timer already running: #{same[0]['id']} {describe(same[0])}")
+        record_thread(ts["id"])
         print(f"tt auto: this session owns timer #{ts['id']}. When the task is done, book it with "
               f"tt stop --id {ts['id']} --end <time of last real work> <description>; never leave it running.")
     except (TTError, OSError) as e:

@@ -74,7 +74,8 @@ Customer, project and activity names match on any unique part, and case and acce
 description, so running them twice books the time once.
 
 Kimai limits how many timers one user can run at once and silently ends the oldest one when you start one more.
-`tt auto` reads that limit and starts no timer when it is reached. `tt start` does not check it.
+`tt auto` reads that limit and starts no timer when it is reached or when Kimai does not report it. A lock keeps
+parallel `tt auto` runs on one machine within the limit. `tt start` does not check it.
 
 `tt status` shows each running timer as customer/project, elapsed time and description. `tt status --statusbar`
 prints one short line for a status bar. Start, stop and cancel also send
