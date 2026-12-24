@@ -8,6 +8,7 @@ import json
 import os
 import tempfile
 import threading
+import time
 import unittest
 from unittest import mock
 
@@ -174,6 +175,61 @@ class TT(unittest.TestCase):
                     mock.patch.object(tt.OPENER, "open", side_effect=[answer]):
                 with self.assertRaises(tt.TTError):
                     tt.api("GET", "/users/me")
+
+    def run_auto(self, running, limit, sessions):
+        """Run tt auto in parallel sessions, each for its own project, against a fake Kimai with `running` timers."""
+        timers = [{"id": i, "begin": "2026-01-01T08:00:00+0100", "project": {"id": i}} for i in range(running)]
+        local = threading.local()
+
+        def api(method, path, body=None, timeout=10):
+            if path == "/config/timesheet":
+                return {"activeEntriesHardLimit": limit} if limit else {}
+            if path == "/timesheets/active":
+                found = list(timers)
+                time.sleep(0.02)  # without the lock, every session counts before the first one starts
+                return found
+            self.assertEqual((method, path), ("POST", "/timesheets"))
+            timers.append({"id": 100 + body["project"], "begin": body["begin"], "project": {"id": body["project"]}})
+            return timers[-1]
+
+        def session(project):
+            local.project = project
+            tt.auto([])
+
+        with tempfile.TemporaryDirectory() as d, contextlib.redirect_stdout(io.StringIO()) as out, \
+                mock.patch.dict(tt.os.environ), \
+                mock.patch.multiple(tt, CONF_DIR=d, AUTO_LOCK=os.path.join(d, "auto.lock"), api=api,
+                                    cwd_customer=lambda: "x", activity_id=lambda name: 1, refresh_bar=lambda: None,
+                                    record_thread=lambda ts_id: None,
+                                    project_for=lambda c: {"id": local.project, "parentTitle": "x"}):
+            tt.os.environ.pop("TT_NOAUTO", None)
+            threads = [threading.Thread(target=session, args=(50 + i,)) for i in range(sessions)]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join()
+        return len(timers), out.getvalue()
+
+    def test_auto_starts_below_the_limit(self):
+        count, out = self.run_auto(running=4, limit=5, sessions=1)
+        self.assertEqual(count, 5)
+        self.assertIn("this session owns timer #150", out)
+
+    def test_auto_starts_nothing_at_the_limit(self):
+        count, out = self.run_auto(running=5, limit=5, sessions=1)
+        self.assertEqual(count, 5)
+        self.assertEqual(out, "tt auto: 5 timers run and Kimai allows 5, no timer started; "
+                              "book the time later with tt log\n")
+
+    def test_auto_starts_nothing_when_the_limit_is_unknown(self):
+        count, out = self.run_auto(running=0, limit=None, sessions=1)
+        self.assertEqual(count, 0)
+        self.assertIn("no timer started", out)
+
+    def test_parallel_auto_sessions_stay_within_the_limit(self):
+        count, out = self.run_auto(running=3, limit=5, sessions=6)
+        self.assertEqual(count, 5)
+        self.assertEqual(out.count("no timer started"), 4)
 
     def test_pr_missing_dir_is_a_clear_error(self):
         with tempfile.TemporaryDirectory() as home, \

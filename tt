@@ -8,7 +8,8 @@
   tt cancel [--id N]             delete a running timer, nothing booked
                                  --id is needed only when several timers run (parallel agents)
   tt auto                        SessionStart hook: start the default activity for the repo in cwd unless a timer
-                                 for the same project already runs (TT_NOAUTO=1 skips)
+                                 for the same project already runs or the Kimai limit of running timers is
+                                 reached (TT_NOAUTO=1 skips)
   tt settle [--dry-run]          T3 settle script: ask the settled thread to book the timers it ran
                                  (tt auto/start record the T3CODE_THREAD_ID that runs each timer)
   tt log CUSTOMER ACTIVITY BEGIN END DESCRIPTION... [--tag T] [--nonbillable]
@@ -42,6 +43,7 @@ CONFIG = os.path.join(CONF_DIR, "config.json")
 CONF = {}  # filled from CONFIG by load_config() at startup
 CACHE = os.path.join(CONF_DIR, "me.json")
 THREADS = os.path.join(CONF_DIR, "threads.json")  # timer id -> T3 threads that ran it / were asked to book it
+AUTO_LOCK = os.path.join(CONF_DIR, "auto.lock")  # held while tt auto counts the timers and starts one
 T3 = os.path.expanduser("~/.local/bin/t3")
 SB_SIGNAL = 13
 FMT = "%Y-%m-%dT%H:%M:%S"
@@ -502,7 +504,8 @@ def record_thread(ts_id):
 
 
 def auto(args):
-    """SessionStart hook: start a default activity timer for the repo in cwd unless one runs. Never fails."""
+    """SessionStart hook: start a default activity timer for the repo in cwd unless one runs or the Kimai limit
+    of running timers is reached. Never fails."""
     try:
         if os.environ.get("TT_NOAUTO"):
             return print("tt auto: skipped (TT_NOAUTO)")
@@ -510,14 +513,26 @@ def auto(args):
         if cust is None:
             return print("tt auto: not a git repo, no timer")
         proj = project_for(cust)
-        same = [t for t in active() if (t.get("project") or {}).get("id") == proj["id"]]
-        if same:
-            record_thread(same[0]["id"])
-            return print(f"tt auto: timer already running: #{same[0]['id']} {describe(same[0])}")
-        ts = start([cust, CONF["default_activity"], "auto"])
+        os.makedirs(CONF_DIR, exist_ok=True)
+        # Sessions often start together. The lock keeps two of them from both taking the last free timer.
+        with open(AUTO_LOCK, "w") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            run = active()
+            same = [t for t in run if (t.get("project") or {}).get("id") == proj["id"]]
+            if same:
+                record_thread(same[0]["id"])
+                return print(f"tt auto: timer already running: #{same[0]['id']} {describe(same[0])}")
+            # Kimai silently ends the oldest timer when one more than the limit starts.
+            limit = (api("GET", "/config/timesheet") or {}).get("activeEntriesHardLimit")
+            if not isinstance(limit, int):
+                raise TTError("Kimai does not report activeEntriesHardLimit")
+            if len(run) >= limit:
+                return print(f"tt auto: {len(run)} timers run and Kimai allows {limit}, no timer started; "
+                             "book the time later with tt log")
+            ts = start([cust, CONF["default_activity"], "auto"])
         print(f"tt auto: this session owns timer #{ts['id']}. When the task is done, book it with "
               f"tt stop --id {ts['id']} --end <time of last real work> <description>; never leave it running.")
-    except TTError as e:
+    except (TTError, OSError) as e:
         print(f"tt auto: {e} (no timer started; run tt start manually)")
 
 
