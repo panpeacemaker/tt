@@ -56,7 +56,8 @@ Then run `tt login`. Run it again after you change `url` or the Bitwarden or Clo
   tt cancel [--id N]             delete a running timer, nothing booked
                                  --id is needed only when several timers run (parallel agents)
   tt auto                        SessionStart hook: start the default activity for the repo in cwd unless a timer
-                                 for the same project already runs (TT_NOAUTO=1 skips)
+                                 for the same project already runs or the Kimai limit of running timers is
+                                 reached (TT_NOAUTO=1 skips)
   tt settle [--dry-run]          T3 settle script: ask the settled thread to book the timers it ran
                                  (tt auto/start record the T3CODE_THREAD_ID that runs each timer)
   tt log CUSTOMER ACTIVITY BEGIN END DESCRIPTION... [--tag T] [--nonbillable]
@@ -71,6 +72,10 @@ Customer, project and activity names match on any unique part, and case and acce
 
 `tt log` and `tt pr` skip an entry when one between a day before its begin and its end already has the same
 description, so running them twice books the time once.
+
+Kimai limits how many timers one user can run at once and silently ends the oldest one when you start one more.
+`tt auto` reads that limit and starts no timer when it is reached or when Kimai does not report it. A lock keeps
+parallel `tt auto` runs on one machine within the limit. `tt start` does not check it.
 
 `tt status` shows each running timer as customer/project, elapsed time and description. `tt status --statusbar`
 prints one short line for a status bar. Start, stop and cancel also send
